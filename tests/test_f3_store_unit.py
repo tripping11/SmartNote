@@ -4,6 +4,7 @@ import pytest
 
 from indexer.f3_store import (
     JsonMetadataStore,
+    SQLiteMetadataStore,
     StorageConfig,
     SchemaVersionMismatch,
     StoreWriteError,
@@ -99,3 +100,25 @@ def test_u5_json_orphan_tmp_ignored(tmp_path: Path) -> None:
     (tmp_path / "registry.json.tmp.999.abc").write_text("partial", encoding="utf-8")
 
     assert store.load() == {"scan_id_counter": 1, "entries": {}}
+
+def test_u6_sqlite_roundtrip(tmp_path: Path) -> None:
+    db_path = tmp_path / "registry.sqlite"
+    store = SQLiteMetadataStore(StorageConfig(backend="sqlite", path=db_path))
+    snapshot = {"scan_id_counter": 3, "entries": {"a.md": {"doc_id": "a.md"}}}
+
+    store.save(snapshot)
+    assert store.load() == snapshot
+
+
+def test_u7_sqlite_schema_version_mismatch(tmp_path: Path) -> None:
+    db_path = tmp_path / "registry.sqlite"
+    store = SQLiteMetadataStore(StorageConfig(backend="sqlite", path=db_path))
+    store.save({"scan_id_counter": 1, "entries": {}})
+
+    import sqlite3
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE registry_snapshot SET store_schema_version = 999 WHERE id = 1")
+        conn.commit()
+
+    with pytest.raises(SchemaVersionMismatch):
+        store.load()

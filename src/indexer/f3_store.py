@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import time
+import sqlite3
 
 
 STORE_SCHEMA_VERSION = 1
@@ -158,6 +159,76 @@ class JsonMetadataStore:
             except Exception:
                 pass
             raise StoreWriteError("json save failed") from exc
+
+    def close(self) -> None:
+        return None
+
+
+_SQLITE_DDL = """
+CREATE TABLE IF NOT EXISTS registry_snapshot (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    store_schema_version INTEGER NOT NULL,
+    written_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64),
+    payload_scan_id INTEGER,
+    payload_merkle_root TEXT
+);
+"""
+
+
+class SQLiteMetadataStore:
+    def __init__(self, config: StorageConfig) -> None:
+        self._config = config
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._config.path)
+        conn.execute("PRAGMA busy_timeout = 2000")
+        if self._config.sqlite_journal_mode:
+            conn.execute(f"PRAGMA journal_mode={self._config.sqlite_journal_mode}")
+        if self._config.sqlite_synchronous:
+            conn.execute(f"PRAGMA synchronous={self._config.sqlite_synchronous}")
+        return conn
+
+    def exists(self) -> bool:
+        if not self._config.path.exists():
+            return False
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM registry_snapshot WHERE id = 1"
+                ).fetchone()
+                return row is not None
+        except Exception:
+            return False
+
+    def load(self) -> Optional[dict]:
+        if not self._config.path.exists():
+            return None
+        try:
+            with self._connect() as conn:
+                conn.execute(_SQLITE_DDL)
+                row = conn.execute(
+                    "SELECT store_schema_version, payload_json, payload_sha256 "
+                    "FROM registry_snapshot WHERE id = 1"
+                ).fetchone()
+                if row is None:
+                    return None
+                store_version, payload_json, payload_sha = row
+        except Exception as exc:
+            raise StoreLoadError("sqlite load failed") from exc
+        if store_version != self._config.schema_version:
+            raise SchemaVersionMismatch("store schema version mismatch")
+        payload_sha_calc = _sha256_hex(payload_json)
+        if payload_sha_calc != payload_sha:
+            raise StoreLoadError("payload checksum mismatch")
+        try:
+            return json.loads(payload_json)
+        except Exception as exc:
+            raise StoreLoadError("payload json decode failed") from exc
+
+    def save(self, snapshot: dict, failpoint: Optional[Callable[[str], None]] = None) -> None:
+        raise NotImplementedError
 
     def close(self) -> None:
         return None
