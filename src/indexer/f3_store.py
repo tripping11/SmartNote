@@ -228,7 +228,50 @@ class SQLiteMetadataStore:
             raise StoreLoadError("payload json decode failed") from exc
 
     def save(self, snapshot: dict, failpoint: Optional[Callable[[str], None]] = None) -> None:
-        raise NotImplementedError
+        payload = make_persistable_snapshot(snapshot)
+        payload_json = _canonical_json(payload)
+        payload_sha = _sha256_hex(payload_json)
+        written_at = int(time.time() * 1000)
+        try:
+            with self._connect() as conn:
+                conn.execute(_SQLITE_DDL)
+                conn.execute("BEGIN IMMEDIATE")
+                if failpoint:
+                    failpoint("before_write")
+                conn.execute(
+                    """
+                    INSERT INTO registry_snapshot
+                    (id, store_schema_version, written_at_ms, payload_json, payload_sha256, payload_scan_id, payload_merkle_root)
+                    VALUES (1, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                      store_schema_version = excluded.store_schema_version,
+                      written_at_ms        = excluded.written_at_ms,
+                      payload_json         = excluded.payload_json,
+                      payload_sha256       = excluded.payload_sha256,
+                      payload_scan_id      = excluded.payload_scan_id,
+                      payload_merkle_root  = excluded.payload_merkle_root
+                    """,
+                    (
+                        self._config.schema_version,
+                        written_at,
+                        payload_json,
+                        payload_sha,
+                        payload.get("scan_id_counter"),
+                        payload.get("merkle_root"),
+                    ),
+                )
+                if failpoint:
+                    failpoint("after_write_before_commit_or_replace")
+                conn.execute("COMMIT")
+                if failpoint:
+                    failpoint("after_commit_or_replace")
+        except Exception as exc:
+            try:
+                with self._connect() as conn:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise StoreWriteError("sqlite save failed") from exc
 
     def close(self) -> None:
         return None

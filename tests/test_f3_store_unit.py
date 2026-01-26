@@ -122,3 +122,31 @@ def test_u7_sqlite_schema_version_mismatch(tmp_path: Path) -> None:
 
     with pytest.raises(SchemaVersionMismatch):
         store.load()
+
+
+def test_u8_sqlite_atomic_fail_mid_transaction(tmp_path: Path) -> None:
+    db_path = tmp_path / "registry.sqlite"
+    store = SQLiteMetadataStore(StorageConfig(backend="sqlite", path=db_path))
+    old = {"scan_id_counter": 1, "entries": {}}
+    store.save(old)
+
+    def boom(stage: str) -> None:
+        if stage == "after_write_before_commit_or_replace":
+            raise RuntimeError("fail")
+
+    with pytest.raises(StoreWriteError):
+        store.save({"scan_id_counter": 2, "entries": {}}, failpoint=boom)
+    assert store.load() == old
+
+
+def test_u9_save_overwrite_roundtrip(tmp_path: Path) -> None:
+    db_path = tmp_path / "registry.sqlite"
+    store = SQLiteMetadataStore(StorageConfig(backend="sqlite", path=db_path))
+    s1 = {"scan_id_counter": 1, "entries": {"a": {"doc_id": "a"}}}
+    s2 = {"scan_id_counter": 2, "entries": {"b": {"doc_id": "b"}}}
+    store.save(s1)
+    assert store.load() == s1
+    store.save(s2)
+    assert store.load() == s2
+    store.save(s1)
+    assert store.load() == s1
