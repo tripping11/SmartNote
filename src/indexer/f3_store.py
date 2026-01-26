@@ -92,6 +92,14 @@ class JsonMetadataStore:
         return self._config.path.exists()
 
     def load(self) -> Optional[dict]:
+        try:
+            for tmp in self._config.path.parent.glob(f"{self._config.path.name}.tmp.*"):
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
         path = self._config.path
         if not path.exists():
             return None
@@ -109,7 +117,47 @@ class JsonMetadataStore:
         return payload
 
     def save(self, snapshot: dict, failpoint: Optional[Callable[[str], None]] = None) -> None:
-        raise NotImplementedError
+        payload = make_persistable_snapshot(snapshot)
+        payload_json = _canonical_json(payload)
+        envelope = {
+            "store_schema_version": self._config.schema_version,
+            "written_at_ms": int(time.time() * 1000),
+            "payload_sha256": _sha256_hex(payload_json),
+            "payload": payload,
+        }
+        tmp_path = self._config.path.with_name(
+            f"{self._config.path.name}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
+        )
+        try:
+            if failpoint:
+                failpoint("before_write")
+            with tmp_path.open("w", encoding="utf-8") as handle:
+                handle.write(_canonical_json(envelope))
+                handle.flush()
+                if self._config.fsync:
+                    os.fsync(handle.fileno())
+            if failpoint:
+                failpoint("after_write_before_commit_or_replace")
+            os.replace(tmp_path, self._config.path)
+            if self._config.fsync:
+                try:
+                    dir_fd = os.open(self._config.path.parent, os.O_DIRECTORY)
+                except Exception:
+                    dir_fd = None
+                if dir_fd is not None:
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+            if failpoint:
+                failpoint("after_commit_or_replace")
+        except Exception as exc:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
+            raise StoreWriteError("json save failed") from exc
 
     def close(self) -> None:
         return None

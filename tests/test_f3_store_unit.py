@@ -6,6 +6,7 @@ from indexer.f3_store import (
     JsonMetadataStore,
     StorageConfig,
     SchemaVersionMismatch,
+    StoreWriteError,
     make_persistable_snapshot,
 )
 
@@ -57,3 +58,44 @@ def test_u2_json_schema_version_mismatch(tmp_path: Path) -> None:
     store = JsonMetadataStore(StorageConfig(backend="json", path=path))
     with pytest.raises(SchemaVersionMismatch):
         store.load()
+
+
+def test_u3_json_atomic_fail_before_write(tmp_path: Path) -> None:
+    path = tmp_path / "registry.json"
+    store = JsonMetadataStore(StorageConfig(backend="json", path=path))
+    old = {"scan_id_counter": 1, "entries": {}}
+    store.save(old)
+
+    def boom(stage: str) -> None:
+        if stage == "before_write":
+            raise RuntimeError("fail")
+
+    with pytest.raises(StoreWriteError):
+        store.save({"scan_id_counter": 2, "entries": {}}, failpoint=boom)
+    assert store.load() == old
+
+
+def test_u4_json_atomic_fail_after_write(tmp_path: Path) -> None:
+    path = tmp_path / "registry.json"
+    store = JsonMetadataStore(StorageConfig(backend="json", path=path))
+    old = {"scan_id_counter": 1, "entries": {}}
+    store.save(old)
+
+    def boom(stage: str) -> None:
+        if stage == "after_write_before_commit_or_replace":
+            raise RuntimeError("fail")
+
+    with pytest.raises(StoreWriteError):
+        store.save({"scan_id_counter": 2, "entries": {}}, failpoint=boom)
+
+    assert store.load() == old
+    assert not list(tmp_path.glob("registry.json.tmp.*"))
+
+
+def test_u5_json_orphan_tmp_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "registry.json"
+    store = JsonMetadataStore(StorageConfig(backend="json", path=path))
+    store.save({"scan_id_counter": 1, "entries": {}})
+    (tmp_path / "registry.json.tmp.999.abc").write_text("partial", encoding="utf-8")
+
+    assert store.load() == {"scan_id_counter": 1, "entries": {}}
