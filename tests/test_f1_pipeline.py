@@ -190,3 +190,116 @@ Body
     assert docs[0].text.startswith("# Real Content")
     assert "title: Test" not in docs[0].text
 
+
+def test_stable_order_produces_sorted_output(tmp_path: Path) -> None:
+    """Test that stable_order=True produces documents sorted by path."""
+    # Create files in reverse alphabetical order
+    for name in ["z.md", "m.md", "a.md"]:
+        (tmp_path / name).write_text(f"content-{name}", encoding="utf-8")
+
+    collected: list[str] = []
+
+    def on_document(doc) -> None:
+        collected.append(doc.relpath)
+
+    from indexer.f1_pipeline import scan_markdown_concurrently
+    config = ScanConfig(roots=[tmp_path], stable_order=True)
+    scan_markdown_concurrently(config, on_document=on_document)
+
+    assert collected == ["a.md", "m.md", "z.md"]
+
+
+def test_max_file_bytes_skips_large_files(tmp_path: Path) -> None:
+    """Test that files exceeding max_file_bytes are skipped."""
+    small = tmp_path / "small.md"
+    large = tmp_path / "large.md"
+    small.write_text("tiny", encoding="utf-8")
+    large.write_text("x" * 1000, encoding="utf-8")
+
+    config = ScanConfig(roots=[tmp_path], max_file_bytes=100)
+    docs, errors, stats = scan_markdown_collect(config)
+
+    assert errors == []
+    assert stats.skipped == 1
+    assert stats.processed_ok == 1
+    assert {doc.relpath for doc in docs} == {"small.md"}
+
+
+def test_cancel_event_stops_processing(tmp_path: Path) -> None:
+    """Test that setting cancel_event stops processing gracefully."""
+    for i in range(50):
+        (tmp_path / f"f{i}.md").write_text(f"content-{i}", encoding="utf-8")
+
+    cancel_event = threading.Event()
+    call_count = 0
+
+    def slow_read(path: Path) -> bytes:
+        nonlocal call_count
+        call_count += 1
+        if call_count >= 5:
+            cancel_event.set()
+        time.sleep(0.01)
+        return path.read_bytes()
+
+    config = ScanConfig(roots=[tmp_path], io_workers=1, cpu_workers=1)
+    docs, errors, stats = scan_markdown_collect(
+        config,
+        cancel_event=cancel_event,
+        read_file_fn=slow_read,
+    )
+
+    # Should have processed fewer than all files due to cancellation
+    assert stats.processed_ok < 50
+
+
+def test_multiple_roots(tmp_path: Path) -> None:
+    """Test scanning multiple root directories."""
+    root1 = tmp_path / "dir1"
+    root2 = tmp_path / "dir2"
+    root1.mkdir()
+    root2.mkdir()
+    (root1 / "a.md").write_text("from dir1", encoding="utf-8")
+    (root2 / "b.md").write_text("from dir2", encoding="utf-8")
+
+    config = ScanConfig(roots=[root1, root2])
+    docs, errors, stats = scan_markdown_collect(config)
+
+    assert errors == []
+    assert stats.discovered_files == 2
+    assert stats.processed_ok == 2
+    assert {doc.relpath for doc in docs} == {"a.md", "b.md"}
+
+
+def test_empty_directory(tmp_path: Path) -> None:
+    """Test scanning an empty directory."""
+    config = ScanConfig(roots=[tmp_path])
+    docs, errors, stats = scan_markdown_collect(config)
+
+    assert docs == []
+    assert errors == []
+    assert stats.discovered_files == 0
+    assert stats.processed_ok == 0
+
+
+def test_preprocess_error_handling(tmp_path: Path) -> None:
+    """Test that errors in preprocess_fn are handled properly."""
+    (tmp_path / "good.md").write_text("good content", encoding="utf-8")
+    (tmp_path / "bad.md").write_text("bad content", encoding="utf-8")
+
+    def failing_preprocess(text: str) -> str:
+        if "bad" in text:
+            raise ValueError("simulated error")
+        return text
+
+    config = ScanConfig(roots=[tmp_path])
+    docs, errors, stats = scan_markdown_collect(
+        config,
+        preprocess_fn=failing_preprocess,
+    )
+
+    # One file should succeed, one should fail
+    assert stats.processed_ok == 1
+    assert len(errors) == 1
+    assert errors[0].stage == "process"
+    assert {doc.relpath for doc in docs} == {"good.md"}
+
